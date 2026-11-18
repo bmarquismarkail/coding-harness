@@ -53,6 +53,14 @@ class PageArgs(Contract):
     limit: int = Field(default=10, ge=1, le=20)
 
 
+class EditRejected(ValueError):
+    """A broker rejection with a stable reason code for recovery feedback."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 class Change(Contract):
     path: str
     expected_hash: str | None
@@ -118,11 +126,20 @@ class ToolBroker:
         self.pool = None
 
     def schemas(self):
+        return self.tool_schemas(
+            mode=self.mode, scoped=self.scope is not None, replacement=self.checks.replacement,
+            check_after_edit=self.checks.runner.profile.check_after_edit,
+        )
+
+    @staticmethod
+    def tool_schemas(*, mode, scoped, replacement, check_after_edit):
         allowed = dict(READ_TOOLS)
-        if self.scope is None:
+        if not scoped:
             allowed.update(WRITE_TOOLS)
-            if self.mode == "review":
+            if mode == "review":
                 allowed.pop("apply_patch")
+        if not scoped and mode == "implement" and replacement and replacement.evidence:
+            allowed["read_replacement_evidence"] = EmptyArgs
         allowed["report_findings"] = ReportFindingsArgs
         descriptions = {
             "apply_patch": "Create, replace, or delete files. Read existing files first and supply their sha256 as expected_hash; use null only for new files. Preserve the original tests.",
@@ -130,16 +147,24 @@ class ToolBroker:
             "register_check": "Freeze new acceptance test files, or add a regression/build check bound to unchanged original test/build files. Check IDs and original oracles cannot be replaced.",
             "delegate": "Start focused read-only specialists with explicit file/directory scopes. Collect them before editing or executing commands.",
             "collect": "Wait for named specialists and collect their reports. A required worker failure can be resumed without repeating completed workers.",
+            "read_replacement_evidence": "Read the frozen replacement evidence before writing the target C. Takes no arguments.",
             "read_evidence": "Recover previously issued evidence only if its source hash is still valid.",
         }
+        if mode == "review" or check_after_edit:
+            descriptions["run_command"] = "Run a command with a read-only workspace and writable /tmp. Use run_check for registered checks."
         return {name: {"description": descriptions.get(name, name.replace("_", " ")),
                        "parameters": cls.model_json_schema()} for name, cls in allowed.items()}
 
     def invoke(self, name: str, args: dict, *, key: str):
         if name not in self.schemas():
             raise PermissionError(f"tool {name!r} is not available for this role")
-        schema = {**READ_TOOLS, **WRITE_TOOLS}[name]
-        parsed = schema.model_validate(args)
+        schema = {**READ_TOOLS, **WRITE_TOOLS, "read_replacement_evidence": EmptyArgs}[name]
+        try:
+            parsed = schema.model_validate(args)
+        except ValueError as exc:
+            if name == "apply_patch":
+                raise EditRejected("invalid_arguments", str(exc)) from exc
+            raise
         self.store.consume(self.run_id)
         if name in {"apply_patch", "run_command", "run_check", "register_check"} and self.pool and self.pool.pending():
             raise ValueError("collect running specialists before changing or executing the workspace")
@@ -148,9 +173,17 @@ class ToolBroker:
         self.store.event(self.run_id, "tool", {"tool": name, "artifact_id": artifact})
         # Return a bounded observation; complete data stays recoverable by ID.
         raw = json.dumps(result, ensure_ascii=False)
-        if len(raw) > 8000:
+        if len(raw) > 8000 and name != "read_replacement_evidence":
             return {"artifact_id": artifact, "preview": raw[:6000], "truncated": True}
         return {"artifact_id": artifact, "result": result}
+
+    def read_replacement_evidence(self, _args: EmptyArgs, *, key: str):
+        evidence = self.checks.replacement.evidence
+        frozen = self.store.run_dir(self.run_id) / "artifacts" / evidence.sha256
+        raw = frozen.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != evidence.sha256:
+            raise ValueError("frozen replacement evidence digest mismatch")
+        return {"kind": "replacement_evidence", "sha256": evidence.sha256, "text": raw.decode("utf-8")}
 
     def report_findings(self, args: ReportFindingsArgs, *, key):
         artifact = self.store.artifact(self.run_id, args.model_dump())
@@ -180,6 +213,8 @@ class ToolBroker:
 
     def read_file(self, args: ReadArgs, *, record_read=True, **_):
         path = self._path(args.path, args.baseline)
+        if path.is_dir():
+            raise ValueError(f"{args.path} is a directory; use list_files to find a file to read")
         if path.stat().st_size > 1024*1024:
             raise ValueError("file exceeds the text-read limit")
         raw = path.read_bytes()
@@ -245,12 +280,19 @@ class ToolBroker:
             if record.get("baseline", False) or digest(baseline) != record["sha256"]:
                 raise ValueError("source evidence is stale; read the current file again")
             record["validated_against"] = "baseline"
+        record.setdefault("evidence_id", args.artifact_id)
         return record
 
     def read_artifact(self, args: ArtifactArgs, **_):
         if self.scope is not None:
             # A specialist must not recover an unscoped writer/worker transcript.
             self.read_evidence(EvidenceArgs(artifact_id=args.artifact_id))
+        elif self.mode == "implement" and self.checks.replacement:
+            checkpoint = self.checks.compilable_checkpoint() or {}
+            compile_result = self.checks.recorded_compile(tree_hash(self.workspace.root)) or {}
+            if args.artifact_id not in {checkpoint.get("source_artifact"), checkpoint.get("comparison_artifact"),
+                                        compile_result.get("artifact_id")}:
+                raise PermissionError("only the retained compilable source, comparison, and current compile result are available")
         return self.store.read_artifact(self.run_id, args.artifact_id, args.offset, args.limit)
 
     def list_checks(self, args: PageArgs, **_):
@@ -328,16 +370,23 @@ class ToolBroker:
         action_hash = hashlib.sha256(args.model_dump_json().encode()).hexdigest()
         if receipt and receipt["data"].get("action_hash") != action_hash:
             raise RuntimeError("edit receipt does not match the pending action; refusing ambiguous replay")
+        if receipt and receipt["state"] == "completed" and receipt["data"].get("no_change"):
+            return receipt["data"]
         seen = set()
         changes = []
         for change in args.changes:
             self.require_instructions(change.path)
             if change.path in seen:
-                raise ValueError("duplicate patch path")
+                raise EditRejected("duplicate_path", "duplicate patch path")
             seen.add(change.path)
-            path = self._path(change.path)
+            try:
+                path = self._path(change.path)
+            except ValueError as exc:
+                raise EditRejected("invalid_path", str(exc)) from exc
             if any(p.is_symlink() for p in [path, *path.parents] if p.is_relative_to(self.workspace.root)):
-                raise ValueError("editing through symlinks is forbidden")
+                raise EditRejected("invalid_path", "editing through symlinks is forbidden")
+            if path.is_dir():
+                raise EditRejected("invalid_path", f"{change.path} is a directory; apply_patch requires a file path")
             current = digest(path)
             after = hashlib.sha256(change.content.encode()).hexdigest() if change.content is not None else None
             if receipt and current == after:
@@ -345,10 +394,17 @@ class ToolBroker:
                 changes.append((change, path, after, complete))
                 continue
             if current != change.expected_hash:
-                raise ValueError(f"source changed for {change.path}; read it again before editing")
-            changes.append((change, path, after, False))
+                raise EditRejected("stale_hash", f"source changed for {change.path}; read it again before editing")
+            unchanged = (self.checks.replacement is not None and current == after
+                         and (change.executable is None or not path.exists()
+                              or bool(path.stat().st_mode & 0o111) == change.executable))
+            changes.append((change, path, after, unchanged))
         desired = {c.path: {"before": c.expected_hash, "after": after} for c, p, after, done in changes}
-        self.store.save_receipt(self.run_id, key, "edit", "started", {"files": desired, "action_hash": action_hash})
+        no_change = bool(self.checks.replacement and (
+            receipt["data"].get("no_change") if receipt else all(done for _, _, _, done in changes)
+        ))
+        self.store.save_receipt(self.run_id, key, "edit", "started",
+                                {"files": desired, "action_hash": action_hash, "no_change": no_change})
         for change, path, after, done in changes:
             if done:
                 continue
@@ -372,6 +428,8 @@ class ToolBroker:
                 if Path(temporary).exists():
                     Path(temporary).unlink()
         result = {"files": desired, "source_hash": tree_hash(self.workspace.root), "action_hash": action_hash}
+        if no_change:
+            result["no_change"] = True
         self.store.save_receipt(self.run_id, key, "edit", "completed", result)
         return result
 
@@ -379,7 +437,10 @@ class ToolBroker:
         before = tree_hash(self.workspace.root)
         self.store.save_receipt(self.run_id, key, "command", "started", {"argv": args.argv, "cwd":args.cwd, "source_hash":before})
         try:
-            result = self.checks.runner.run(self.workspace.root, args.argv, cwd=args.cwd, timeout=args.timeout_seconds)
+            result = self.checks.runner.run(
+                self.workspace.root, args.argv, cwd=args.cwd, timeout=args.timeout_seconds,
+                read_only=self.mode == "review" or self.checks.runner.profile.check_after_edit,
+            )
         except CommandCancelled as exc:
             data = {**exc.result, "source_hash": before, "verified": False}
             data["artifact_id"] = self.store.artifact(self.run_id, data)
