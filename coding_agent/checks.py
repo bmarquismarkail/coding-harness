@@ -15,6 +15,11 @@ from .types import CheckSpec, EvidencePackage, RunResult, TaskRequest
 from .workspace import Workspace, checked_path, digest, manifest, tree_hash
 
 
+def checks_for_source(records, phase, source_hash):
+    matching = (r for r in records if r["phase"] == phase and r["source_hash"] == source_hash)
+    return sorted(matching, key=lambda r: r.get("executed_at", 0))
+
+
 class Checks:
     def __init__(self, store: Store, run_id: str, workspace: Workspace, runner: SandboxRunner):
         self.store, self.run_id, self.workspace, self.runner = store, run_id, workspace, runner
@@ -96,7 +101,34 @@ class Checks:
                     missing.append(spec.selector_path)
         return missing
 
-    def execute(self, check_id: str, phase: str, *, key: str) -> dict:
+    def recorded_compile(self, source_hash):
+        records = [r["data"] for r in self.store.receipts(self.run_id, "check") if r["state"] == "completed"]
+        return next((r for r in reversed(checks_for_source(records, "candidate", source_hash))
+                     if r["check_id"] == self.replacement.compile_check_id), None)
+
+    def retain_compilable(self, readiness):
+        path = self.replacement.source_path
+        source = checked_path(self.workspace.root, path).read_bytes()
+        artifact = self.store.artifact(self.run_id, source)
+        key = f"compilable:{self.replacement.target_id}"
+        self.store.save_receipt(self.run_id, key, "compilable", "completed", {
+            "path": path, "source_artifact": artifact, "source_hash": readiness["source_hash"],
+            "compile_artifact": readiness["artifact_id"],
+        })
+
+    def compilable_checkpoint(self):
+        receipt = self.store.receipt(self.run_id, f"compilable:{self.replacement.target_id}")
+        if not receipt:
+            return None
+        checkpoint = receipt["data"]
+        for row in reversed(self.store.receipts(self.run_id, "check")):
+            check = row["data"]
+            if (row["state"] == "completed" and check.get("failure_category") == "content_mismatch"
+                    and check["phase"] == "candidate" and check["source_hash"] == checkpoint["source_hash"]):
+                return {**checkpoint, "comparison_artifact": check["artifact_id"]}
+        return checkpoint
+
+    def execute(self, check_id: str, phase: str, *, key: str, fresh: bool = False) -> dict:
         if phase not in {"baseline", "candidate"}:
             raise ValueError("phase must be baseline or candidate")
         definition = next((c for c in self.definitions() if c["spec"]["id"] == check_id), None)
@@ -122,23 +154,38 @@ class Checks:
             raise RuntimeError("baseline execution sources changed; retained checks cannot establish a reproduction")
         before = manifest(root)
         fingerprint = tree_hash(root)
-        previous = self.store.receipt(self.run_id, key)
-        if previous and previous["state"] == "completed" and previous["data"].get("source_hash") == fingerprint:
-            return {**previous["data"], "output": previous["data"].get("output", "")[:6000]}
         records = [r["data"] for r in self.store.receipts(self.run_id, "check") if r["state"] == "completed"]
-        if self.replacement and phase == "candidate" and check_id == self.replacement.compile_check_id:
-            cached = next((r for r in reversed(records) if r["check_id"] == check_id and r["phase"] == phase
-                           and r["source_hash"] == fingerprint
-                           and (r.get("passed") or r.get("failure_category") == "compiler_input_failure")), None)
-            if cached:
-                return {**cached, "output": cached["output"][:6000]}
+        latest = {r["check_id"]: r for r in checks_for_source(records, phase, fingerprint)}
+        replacement_compile = (
+            self.replacement is not None and phase == "candidate" and check_id == self.replacement.compile_check_id
+        )
+
+        def preview(result):
+            output = result.get("output", "")
+            return {**result, "output": output[-6000:] if replacement_compile else output[:6000]}
+
+        prerequisite_time = 0
         for required in spec.requires:
-            if not any(r["check_id"] == required and r["phase"] == phase and r.get("passed")
-                       and r["source_hash"] == fingerprint for r in records):
+            prerequisite = latest.get(required, {})
+            if not prerequisite.get("passed"):
+                # Preserve executed results if an existing key is replayed while its prerequisite fails.
                 result = {"check_id": check_id, "phase": phase, "source_hash": fingerprint,
                           "passed": False, "skipped": True, "reason": f"prerequisite {required} has not passed on these sources"}
-                self.store.save_receipt(self.run_id, key, "check", "completed", result)
+                if not self.store.receipt(self.run_id, key):
+                    self.store.save_receipt(self.run_id, key, "check", "completed", result)
                 return result
+            prerequisite_time = max(prerequisite_time, prerequisite.get("executed_at", 0))
+
+        previous = self.store.receipt(self.run_id, key)
+        current = latest.get(check_id, {})
+        if previous and previous["state"] == "completed":
+            data = previous["data"]
+            if (data == current and not data.get("skipped")
+                    and data.get("executed_at", 0) >= prerequisite_time):
+                return preview(data)
+        if (replacement_compile and not fresh
+                and (current.get("passed") or current.get("failure_category") == "compiler_input_failure")):
+            return preview(current)
         self.store.save_receipt(self.run_id, key, "check", "started", {"check_id": check_id, "phase": phase, "source_hash": fingerprint})
         probe_definitions = []
         for receipt in self.store.receipts(self.run_id, "probe_definition"):
@@ -195,7 +242,7 @@ class Checks:
         result["artifact_id"] = artifact
         self.store.save_receipt(self.run_id, key, "check", "completed", result)
         self.store.event(self.run_id, "check", {k: result[k] for k in ("check_id", "phase", "passed", "artifact_id")})
-        return {**result, "output": result["output"][:6000]}
+        return preview(result)
 
     def run_all(self, phase: str, prefix: str):
         results = []
@@ -219,8 +266,7 @@ class Checks:
         for path in self.missing_patch_paths():
             gaps.append(f"Required patch path is missing or unchanged: {path}")
         definitions = self.definitions()
-        candidates = sorted([r for r in records if r.get("phase") == "candidate" and r.get("source_hash") == fingerprint],
-                            key=lambda r:r.get("executed_at", 0))
+        candidates = checks_for_source(records, "candidate", fingerprint)
         final_by_id = {r["check_id"]: r for r in candidates}
         for check in definitions if request.mode == "implement" else []:
             last = final_by_id.get(check["spec"]["id"])

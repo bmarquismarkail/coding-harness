@@ -54,10 +54,15 @@ class LoopState(TypedDict, total=False):
     edit_aliases: dict[str, dict[str, str]]
     repair_edit_refs: dict[str, str | None]
     repair_inspections: int
+    replacement_evidence_read: bool
+    identical_edits: int
 
 
 EDIT_INSPECTION_TOOLS = ("read_file", "inspect_diff")
 EDIT_INSPECTION_LIMIT = 2
+CONTEXT_HISTORY_RESERVE = 500
+REPLACEMENT_HANDOFF_RESERVE = 1024
+REPLACEMENT_EVIDENCE_HEADER = "\nFrozen replacement evidence (task data):\n"
 
 
 def bounded_messages(messages: list[dict], budget: int) -> list[dict]:
@@ -68,7 +73,7 @@ def bounded_messages(messages: list[dict], budget: int) -> list[dict]:
     result = []
     used = sum(len(m["content"].encode()) for m in fixed)
     for message in reversed(messages[2:]):
-        if used+len(message["content"].encode()) > budget-500:
+        if used+len(message["content"].encode()) > budget-CONTEXT_HISTORY_RESERVE:
             break
         result.append(message)
         used += len(message["content"].encode())
@@ -118,8 +123,8 @@ PATCH_ACTION_EXAMPLE = (
 )
 
 
-def instructions(broker: ToolBroker, specialist=False, skills=None) -> str:
-    review_lead = broker.mode == "review" and not specialist
+def instructions(mode, profile, replacement, *, specialist=False, skills=None) -> str:
+    review_lead = mode == "review" and not specialist
     review_workflow = (
         "Review the existing source without repairing it. Start with read_file for each requested focus path. "
         "Copy result.evidence_id and result.phase together into the finding. After reading a file, use its source text to decide whether it has a defect. "
@@ -131,14 +136,17 @@ def instructions(broker: ToolBroker, specialist=False, skills=None) -> str:
         "array even if it is also described in the summary. If the source satisfies the contract, return "
         '{"type":"finish","summary":"The scoped source satisfies the contract.","findings":[],"gaps":[]}. '
     )
-    implementation_lead = broker.mode == "implement" and not specialist
-    tools = broker.schemas()
+    implementation_lead = mode == "implement" and not specialist
+    tools = ToolBroker.tool_schemas(
+        mode=mode, scoped=specialist, replacement=replacement, check_after_edit=profile.check_after_edit,
+    )
     if review_lead or implementation_lead:
         tools.pop("read_evidence", None)
-        tools.pop("read_artifact", None)
+        if not (implementation_lead and replacement):
+            tools.pop("read_artifact", None)
     if review_lead:
         tools.pop("report_findings", None)
-    if review_lead or (implementation_lead and broker.checks.runner.profile.check_after_edit):
+    if review_lead or (implementation_lead and profile.check_after_edit):
         tools.pop("run_command", None)
     return (
         "You are a read-only coding specialist. " if specialist else "You are the sole writing coding agent for an isolated repository workspace. "
@@ -170,7 +178,13 @@ def instructions(broker: ToolBroker, specialist=False, skills=None) -> str:
          if implementation_lead else "") +
         ("Baseline checks are already recorded below. Use those results and the source to make the edit. "
          "The harness will run the registered candidate checks after the edit. "
-         if implementation_lead and broker.checks.runner.profile.check_after_edit else "") +
+         if implementation_lead and profile.check_after_edit else "") +
+        (r'For replacement C, send complete source in one JSON string. Example for a new file: '
+         r'{"type":"tool","tool":"apply_patch","args":{"changes":[{"path":"example.c","expected_hash":null,'
+         r'"content":"int example(void) {\n    return 0;\n}\n"}]}}. '
+         r'Use JSON \n for a source newline. JSON \\n writes a literal backslash followed by n. '
+         'Keep deliberate C escapes and macro continuations. '
+         if implementation_lead and replacement else "") +
         "Findings require id,title,claim,path,start_line,end_line,phase and evidence_ids. "
         + (REVIEW_FINDINGS + FINDING_CITATIONS if review_lead else "")
         + ("" if review_lead else "Use report_findings to retain draft findings before further investigation. ") +
@@ -186,6 +200,19 @@ def instructions(broker: ToolBroker, specialist=False, skills=None) -> str:
           'Do not put a tool name in the type field. Findings are JSON objects, not strings. '
           'For example: {"type":"tool","tool":"list_files","args":{"pattern":"*"}}.'
     )
+
+
+def main_prompt(request, profile, skills, *, evidence_bytes=0, seed=""):
+    system = instructions(request.mode, profile, request.replacement, skills=skills)
+    task = f"MODE: {request.mode}; TASK TYPE: {request.task_type}\nTASK: {request.task}\n"
+    if evidence_bytes:
+        needed = (len(system.encode()) + len(task.encode()) + len(REPLACEMENT_EVIDENCE_HEADER.encode())
+                  + evidence_bytes + CONTEXT_HISTORY_RESERVE + REPLACEMENT_HANDOFF_RESERVE)
+        if needed > profile.main_context_bytes:
+            raise ValueError(f"replacement evidence and task require main_context_bytes of at least {needed}")
+        if needed + len(seed.encode()) > profile.main_context_bytes:
+            seed = ""
+    return [{"role": "system", "content": system}, {"role": "user", "content": task + seed}]
 
 
 class SpecialistPool:
@@ -255,7 +282,7 @@ class SpecialistPool:
         broker = ToolBroker(e.store, e.run_id, e.workspace, e.checks, scope=task.paths, mode=e.request.mode, zvec=e.zvec)
         if not data["messages"]:
             seed = e.seed(broker, task.paths, limit=3000, compact_checks=True)
-            system = instructions(broker, specialist=True, skills=e.skills)
+            system = instructions(broker.mode, e.profile, e.request.replacement, specialist=True, skills=e.skills)
             if task.id.startswith(("final-review-", "repair-advice-")):
                 system = (
                     "You are a read-only specialist reviewing a proposed code change. "
@@ -490,6 +517,12 @@ class Engine:
 
     def graph(self, saver):
         """Build the checkpointed model, tool, and finalization loop."""
+        replacement = self.request.replacement
+        evidence_tool = "read_replacement_evidence"
+
+        def evidence_pending(state):
+            return bool(replacement and replacement.evidence and not state.get("replacement_evidence_read"))
+
         def model(state):
             self.guard()
             messages = list(state["messages"])
@@ -497,7 +530,14 @@ class Engine:
             try:
                 bounded = bounded_messages(messages, self.profile.main_context_bytes)
                 refs = state.get("repair_finish_refs", [])
-                if refs and self.profile.constrain_actions and isinstance(self.provider, RecordingProvider):
+                if (evidence_pending(state) and state.get("repair_edit_refs")
+                        and self.profile.constrain_actions and isinstance(self.provider, RecordingProvider)):
+                    raw = self.provider.invoke(bounded, role="main", schema={
+                        "type": "object", "additionalProperties": False, "required": ["type", "tool", "args"],
+                        "properties": {"type": {"const": "tool"}, "tool": {"const": evidence_tool},
+                                       "args": {"type": "object", "additionalProperties": False}},
+                    })
+                elif refs and self.profile.constrain_actions and isinstance(self.provider, RecordingProvider):
                     schema = action_schema()
                     finish = schema["$defs"]["FinishAction"]
                     finish["required"].append("diagnosis_sources")
@@ -528,11 +568,14 @@ class Engine:
                                                 }}},
                     }
                     if state.get("repair_inspections", 0) < EDIT_INSPECTION_LIMIT:
+                        inspection_tools = [*EDIT_INSPECTION_TOOLS]
+                        if replacement:
+                            inspection_tools.append("read_artifact")
                         schema = {"anyOf": [schema, {
                             "type": "object", "additionalProperties": False,
                             "required": ["type", "tool", "args"],
                             "properties": {"type": {"const": "tool"},
-                                           "tool": {"enum": list(EDIT_INSPECTION_TOOLS)},
+                                           "tool": {"enum": inspection_tools},
                                            "args": {"type": "object"}},
                         }]}
                     raw = self.provider.invoke(bounded, role="main", schema=schema)
@@ -551,8 +594,18 @@ class Engine:
                         aliases = state.get("diagnosis_aliases", {})
                         parsed.diagnosis_sources = [aliases.get(citation, citation) for citation in parsed.diagnosis_sources]
                     refs = state.get("repair_edit_refs", {})
-                    if refs:
-                        inspection = isinstance(parsed, ToolAction) and parsed.tool in EDIT_INSPECTION_TOOLS
+                    pending = evidence_pending(state)
+                    reading_evidence = isinstance(parsed, ToolAction) and parsed.tool == evidence_tool
+                    if pending and not reading_evidence:
+                        changes = parsed.args.get("changes") if isinstance(parsed, ToolAction) and parsed.tool == "apply_patch" else None
+                        if refs or (isinstance(changes, list) and any(
+                                isinstance(change, dict) and change.get("path") == replacement.source_path
+                                for change in changes)):
+                            raise ValueError("Call read_replacement_evidence with empty args before writing the target.")
+                    if refs and not reading_evidence:
+                        inspection = isinstance(parsed, ToolAction) and (
+                            parsed.tool in EDIT_INSPECTION_TOOLS or (replacement and parsed.tool == "read_artifact")
+                        )
                         if inspection:
                             if state.get("repair_inspections", 0) >= EDIT_INSPECTION_LIMIT:
                                 raise ValueError("Inspection limit reached. Use apply_patch with a supplied edit reference.")
@@ -635,11 +688,12 @@ class Engine:
                         )
             aliases = dict(state.get("diagnosis_aliases", {}))
             finish_refs = []
+            reading_evidence = isinstance(action, ToolAction) and action.tool == evidence_tool
             inspecting = (
                 state.get("repair_edit_refs") and isinstance(action, ToolAction)
-                and action.tool in EDIT_INSPECTION_TOOLS
+                and (action.tool in EDIT_INSPECTION_TOOLS or (replacement and action.tool == "read_artifact"))
             )
-            edit_refs = dict(state["repair_edit_refs"]) if inspecting else {}
+            edit_refs = dict(state.get("repair_edit_refs", {})) if inspecting or reading_evidence else {}
             inspections = state.get("repair_inspections", 0) + 1 if inspecting else 0
             recovered_investigation = False
             edit_aliases = dict(state.get("edit_aliases", {}))
@@ -661,36 +715,87 @@ class Engine:
                 edit_refs = self.missing_creation_references(self.checks.missing_patch_paths())
                 observation.pop("review_hint", None)
             ledger, progressed = evidence_progress(state.get("progress_ledger", {}), observation, self.coverage.intended_paths)
-            if isinstance(action, ToolAction) and action.tool == "apply_patch" and "error" not in observation:
+            no_change = bool(replacement and observation.get("result", {}).get("no_change"))
+            target_edited = bool(
+                replacement and isinstance(action, ToolAction) and action.tool == "apply_patch"
+                and "error" not in observation
+                and any(change["path"] == replacement.source_path for change in action.args["changes"])
+            )
+            retry_selection = (
+                no_change and target_edited and checked_path(self.workspace.root, replacement.source_path).is_file()
+                and replacement.selector_path in self.checks.missing_patch_paths()
+            )
+            identical_edits = state.get("identical_edits", 0) + 1 if no_change else 0
+            if no_change and not retry_selection:
+                source_hash = observation["result"]["source_hash"]
+                readiness = self.checks.recorded_compile(source_hash)
+                observation["status"] = "no_change"
+                if readiness:
+                    observation["compile_readiness"] = {k: readiness[k] for k in
+                        ("passed", "failure_category", "artifact_id") if k in readiness}
+                edit_refs = dict(state.get("repair_edit_refs", {})) if identical_edits == 1 else {}
+                observation["next_action"] = (
+                    "The source bytes and mode are unchanged. Submit a different correction."
+                    if edit_refs else
+                    "The source is unchanged. Inspect the retained evidence, submit a distinct correction, "
+                    "or finish with an explicit gap."
+                )
+                progressed = False
+            elif isinstance(action, ToolAction) and action.tool == "apply_patch" and "error" not in observation:
                 for change in action.args.get('changes', []):
                     if change.get('expected_hash') is None and change.get('content') is not None:
                         if change['path'] not in self.coverage.intended_paths:
                             self.coverage.intended_paths.append(change['path'])
-                replacement = self.request.replacement
-                if replacement and any(change["path"] == replacement.source_path
-                                       for change in action.args["changes"]):
+                if target_edited:
                     selection = select_replacement(self.checks)
-                    observation["replacement_selection"] = {k: v for k, v in selection.items() if k != "command"}
+                    observation["replacement_selection"] = {k: v for k, v in selection.items() if k not in {"command", "argv"}}
                     if "error" not in selection and not self.checks.missing_patch_paths():
                         self.store.consume(self.run_id)
+                        checkpoint = self.checks.compilable_checkpoint()
+                        edit = observation.get("result", {}).get("files", {}).get(replacement.source_path, {})
+                        restoring = bool(checkpoint and edit.get("after") == checkpoint["source_artifact"]
+                                         and edit.get("before") != edit.get("after"))
                         readiness = self.checks.execute(replacement.compile_check_id, "candidate",
-                                                        key=f"{key}:compile")
-                        observation["compile_readiness"] = readiness
+                                                        key=f"{key}:compile", fresh=restoring)
+                        observation["compile_readiness"] = {
+                            k: readiness[k] for k in ("check_id", "passed", "exit_code", "failure_category",
+                                                      "artifact_id", "source_hash") if k in readiness
+                        }
+                        observation["compile_readiness"]["output"] = readiness.get("output", "")[-2400:]
                         recovered_investigation = readiness.get("passed", False)
-                        if not recovered_investigation:
-                            observation["next_action"] = (
-                                f"Correct the C source at {replacement.source_path} using the compiler output. "
-                                "Preserve the applied selector. No target-byte comparison ran."
-                                if readiness.get("failure_category") == "compiler_input_failure" else
-                                "Diagnose the tool or infrastructure failure. Preserve the applied selector."
-                            )
+                        if recovered_investigation:
+                            self.checks.retain_compilable(readiness)
+                        else:
+                            if readiness.get("failure_category") == "compiler_input_failure":
+                                path = replacement.source_path
+                                target = checked_path(self.workspace.root, path)
+                                edit_refs = {path: digest(target)}
+                                observation["edit_references"] = edit_refs
+                                observation["next_action"] = (
+                                    f"Correct the C source at {path} using the compiler output. "
+                                    "Submit the complete file with the supplied expected_hash. "
+                                    "Preserve the applied selector."
+                                )
+                                source = target.read_bytes().rstrip(b"\r\n")
+                                if ("stray '\\'" in readiness["output"] and rb"\n" in source
+                                        and b"\r" not in source and b"\n" not in source):
+                                    observation["source_format_hint"] = (
+                                        r"Likely double-escaped newlines. Resubmit the complete file using JSON \n "
+                                        r"for physical line breaks. Keep intentional C escapes. "
+                                        "Also resolve the undeclared names reported by the compiler."
+                                    )
+                            else:
+                                observation["next_action"] = (
+                                    "Diagnose the tool or infrastructure failure. Preserve the applied selector."
+                                )
                 patch_id = self.store.artifact(self.run_id, self.workspace.patch())
                 missing_patch_paths = self.checks.missing_patch_paths()
                 progressed = not missing_patch_paths and patch_id != ledger.get("patch")
                 if missing_patch_paths:
                     observation.update(self.required_change_feedback(missing_patch_paths))
                     observation["next_action"] = (
-                        "Resolve automatic selection using the recorded error before candidate checks."
+                        "Resolve the selection error before candidate checks. To retry selection after a transient "
+                        "failure, resubmit the same target source with its current expected_hash."
                         if replacement and "error" in observation.get("replacement_selection", {})
                         else "Edit the required paths before running candidate checks."
                     )
@@ -720,17 +825,31 @@ class Engine:
                                 "findings": [], "gaps": [],
                             }
                             observation["next_action"] += " Copy the diagnosis_sources labels from the finish template exactly."
-                    elif checks:
+                    elif checks and "compile_readiness" not in observation:
                         observation["next_action"] = (
                             "Candidate checks failed. Use the retained check output to correct the source. Preserve original tests."
                         )
                         hint = runtime_repair_hint(checks)
                         if hint:
                             observation["runtime_hint"] = hint
+            if replacement and (no_change or observation.get("compile_readiness", {}).get("failure_category") == "compiler_input_failure"):
+                checkpoint = self.checks.compilable_checkpoint()
+                if checkpoint:
+                    observation["last_compilable_candidate"] = checkpoint
+                    observation["restore_hint"] = (
+                        "Read source_artifact with read_artifact. To restore, submit its complete source via "
+                        "apply_patch with the current expected_hash, then run candidate checks."
+                    )
             creation_handoff = any(ref is None for ref in edit_refs.values())
+            evidence_read = bool(state.get("replacement_evidence_read")
+                                 or (reading_evidence and "error" not in observation))
+            if reading_evidence and evidence_read and not state.get("replacement_evidence_read"):
+                progressed = True
             if creation_handoff and not inspecting:
                 observation["edit_references"] = edit_refs
                 observation["next_action"] = (
+                    "Call read_replacement_evidence with empty args before creating the target."
+                    if replacement and replacement.evidence and not evidence_read else
                     "Create a listed required file now using apply_patch with expected_hash: null and complete source text."
                 )
             streak = 0 if progressed else state.get("reads_since_edit", 0) + 1
@@ -769,10 +888,23 @@ class Engine:
                         edit_refs[path] = visible.get("edit_reference", {}).get("expected_hash", result["sha256"])
                 visible = {**visible, "edit_references": edit_refs,
                            "remaining_inspections": EDIT_INSPECTION_LIMIT - inspections}
-            updates = {"messages": [*state["messages"], {"role": "user", "content": json.dumps(visible)}],
+            messages = list(state["messages"])
+            if reading_evidence and evidence_read and not state.get("replacement_evidence_read"):
+                evidence = REPLACEMENT_EVIDENCE_HEADER + result["text"]
+                fixed_size = sum(len(message["content"].encode()) for message in messages[:2])
+                if (fixed_size + len(evidence.encode()) + CONTEXT_HISTORY_RESERVE + REPLACEMENT_HANDOFF_RESERVE
+                        > self.profile.main_context_bytes):
+                    # Older checkpoints may have been seeded before the evidence space was reserved.
+                    messages[:2] = main_prompt(self.request, self.profile, self.skills,
+                                               evidence_bytes=len(result["text"].encode()))
+                messages[1] = {**messages[1], "content": messages[1]["content"]
+                               + evidence}
+                visible = {**visible, "result": {k: v for k, v in result.items() if k != "text"}}
+            updates = {"messages": [*messages, {"role": "user", "content": json.dumps(visible)}],
                        "reads_since_edit": streak, "progress_ledger": ledger, "protocol_failures": failures,
                        "diagnosis_aliases": aliases, "repair_finish_refs": finish_refs, "edit_aliases": edit_aliases,
-                       "repair_edit_refs": edit_refs, "repair_inspections": inspections}
+                       "repair_edit_refs": edit_refs, "repair_inspections": inspections,
+                       "replacement_evidence_read": evidence_read, "identical_edits": identical_edits}
             if recovered_investigation:
                 updates["partial_reasons"] = [reason for reason in state.get("partial_reasons", [])
                                               if reason != "investigation_incomplete"]
@@ -917,6 +1049,8 @@ class Engine:
                 if edit_refs:
                     feedback["edit_references"] = edit_refs
                     feedback["finish_rejected"] += (
+                        " Call read_replacement_evidence with empty args before creating the target."
+                        if evidence_pending(state) else
                         " Create a listed missing file with apply_patch using expected_hash: null "
                         "and its complete source text in content. Read source or inspect the diff first if needed."
                     )
@@ -1110,9 +1244,15 @@ class Engine:
                     if outstanding and self.run["config"].get("_answer_for") == outstanding[0].value["id"]:
                         initial = Command(resume=self.run["config"]["_answer"])
                 else:
-                    initial = {"step": 0, "messages": [
-                        {"role": "system", "content": instructions(self.broker, skills=self.skills)},
-                        {"role": "user", "content": f"MODE: {self.request.mode}; TASK TYPE: {self.request.task_type}\nTASK: {self.request.task}\n"+self.seed(self.broker, scopes=self.request.focus_paths)}]}
+                    replacement = self.request.replacement
+                    evidence_bytes = 0
+                    if replacement and replacement.evidence:
+                        evidence_bytes = (self.workspace.folder / "artifacts" / replacement.evidence.sha256).stat().st_size
+                    seed = self.seed(self.broker, scopes=self.request.focus_paths,
+                                     limit=2500 if replacement else 5000, compact_checks=bool(replacement))
+                    initial = {"step": 0, "messages": main_prompt(
+                        self.request, self.profile, self.skills, evidence_bytes=evidence_bytes, seed=seed,
+                    )}
                 outcome = graph.invoke(initial, config, durability="sync")
                 if outcome.get("__interrupt__"):
                     question = outcome["__interrupt__"][0].value

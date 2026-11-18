@@ -16,13 +16,13 @@ from unittest.mock import patch
 from coding_agent import CheckSpec, Harness, TaskRequest
 from coding_agent.config import AgentConfig, ConfigError
 from coding_agent.checks import Checks
-from coding_agent.engine import Engine
+from coding_agent.engine import Engine, instructions
 from coding_agent.model import ModelError
 from coding_agent.replacement import select_replacement
 from coding_agent.sandbox import SandboxRunner, SandboxError
 from coding_agent.store import Store
 from coding_agent.tools import Change, PatchArgs, ReadArgs, EvidenceArgs, ToolBroker, WorkerTask
-from coding_agent.types import Profile, ReplacementSpec, parse_action
+from coding_agent.types import Profile, ReplacementEvidence, ReplacementSpec, parse_action
 from coding_agent.workspace import Workspace, digest
 
 EMPTY_REVIEW_JSON = '{"findings":[],"observations":[],"challenges":[],"semantic_concerns":[]}'
@@ -243,7 +243,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("new file mode", result.patch)
         self.assertEqual(calls, 7)
 
-    def replacement_engine(self):
+    def replacement_request(self, evidence_text=None):
         verifier = self.root / "verify.py"
         verifier.write_text("# Frozen test verifier\n")
         selector = self.source / "selector.s"
@@ -255,16 +255,260 @@ class RuntimeTests(unittest.TestCase):
                                original_selector_sha256=digest(selector), selected_selector_sha256=expected,
                                selector_argv=[*argv, "select"], verifier_path=str(verifier),
                                verifier_sha256=digest(verifier), compile_check_id="compile")
-        req = TaskRequest(root=str(self.source), task="Replace the target", replacement=spec,
-                          required_patch_paths=[target, selector.name], readonly_dependencies=[str(verifier)],
-                          checks=[CheckSpec(id="compile", argv=[*argv, "compile"], kind="build"),
-                                  CheckSpec(id="matching", argv=[*argv, "match"], requires=["compile"])])
+        dependencies = [str(verifier)]
+        if evidence_text is not None:
+            evidence = self.root / "disassembly.json"
+            evidence.write_text(evidence_text, encoding="utf-8")
+            spec.evidence = ReplacementEvidence(path=str(evidence), sha256=digest(evidence))
+            dependencies.append(str(evidence))
+        return TaskRequest(root=str(self.source), task="Replace the target", replacement=spec,
+                           required_patch_paths=[target, selector.name], readonly_dependencies=dependencies,
+                           checks=[CheckSpec(id="compile", argv=[*argv, "compile"], kind="build",
+                                             failure_categories={81: "compiler_input_failure"}),
+                                   CheckSpec(id="matching", argv=[*argv, "match"], requires=["compile"],
+                                             failure_categories={80: "content_mismatch"})])
+
+    def replacement_engine(self, *, with_evidence=False):
+        req = self.replacement_request('{"instructions":["return 42"]}' if with_evidence else None)
         run_id = self.harness.submit(req)
         engine = Engine(self.harness.store, run_id, RepairProvider())
         engine.workspace.prepare(self.source)
         engine.checks.initialize(engine.request)
-        (engine.workspace.root / target).write_text("PLACEHOLDER")
+        if not with_evidence:
+            (engine.workspace.root / req.replacement.source_path).write_text("PLACEHOLDER")
         return engine
+
+    def test_replacement_latest_compile_result_gates_comparison_and_replay(self):
+        engine = self.replacement_engine()
+        calls = []
+        compile_exit_code = 0
+
+        def run(_runner, root, argv, **_):
+            command = argv[-1]
+            calls.append(command)
+            if command == "select":
+                (root / "selector.s").write_text("selected\n")
+            return {"exit_code": compile_exit_code if command == "compile" else 0,
+                    "timed_out": False, "output_truncated": False, "output": ""}
+
+        with patch.object(SandboxRunner, "run", autospec=True, side_effect=run):
+            self.assertNotIn("error", select_replacement(engine.checks))
+            self.assertTrue(engine.checks.execute("compile", "candidate", key="original")["passed"])
+            self.assertTrue(engine.checks.execute("matching", "candidate", key="comparison")["passed"])
+            # An unclassified failure must supersede the old pass even though it is not reusable.
+            compile_exit_code = 82
+            restored = engine.checks.execute("compile", "candidate", key="restored", fresh=True)
+            self.assertFalse(restored["passed"])
+            self.assertTrue(engine.checks.execute("matching", "candidate", key="comparison")["skipped"])
+            self.assertTrue(engine.checks.execute("matching", "candidate", key="new-comparison")["skipped"])
+            self.assertFalse(engine.checks.execute("compile", "candidate", key="final-compile")["passed"])
+            self.assertEqual(calls, ["select", "compile", "match", "compile", "compile"])
+            compile_exit_code = 0
+            self.assertTrue(engine.checks.execute("compile", "candidate", key="recovered", fresh=True)["passed"])
+            self.assertTrue(engine.checks.execute("matching", "candidate", key="new-comparison")["passed"])
+            self.assertEqual(calls[-2:], ["compile", "match"])
+
+    def test_replacement_unchanged_source_retries_failed_selection(self):
+        req = self.replacement_request()
+        engine = Engine(self.harness.store, self.harness.submit(req))
+        target = req.replacement.source_path
+        source = "int target(void) { return 1; }\n"
+        source_hash = hashlib.sha256(source.encode()).hexdigest()
+        selections = 0
+        model_calls = 0
+
+        def invoke(messages, *, role, schema=None):
+            nonlocal model_calls
+            model_calls += 1
+            if model_calls == 3:
+                observation = json.loads(messages[-1]["content"])
+                self.assertNotIn("error", observation["replacement_selection"])
+                self.assertTrue(observation["result"]["no_change"])
+                self.assertTrue(observation["compile_readiness"]["passed"])
+                raise InterruptedError("selector retry observed")
+            if model_calls == 2:
+                self.assertIn("error", json.loads(messages[-1]["content"])["replacement_selection"])
+            return json.dumps({"type": "tool", "tool": "apply_patch", "args": {"changes": [
+                {"path": target, "expected_hash": None if model_calls == 1 else source_hash, "content": source},
+            ]}})
+
+        def run(_runner, root, argv, **_):
+            nonlocal selections
+            exit_code = 0
+            if argv[-1] == "select":
+                selections += 1
+                exit_code = int(selections == 1)
+                if not exit_code:
+                    (root / req.replacement.selector_path).write_text("selected\n")
+            return {"exit_code": exit_code, "timed_out": False, "output_truncated": False, "output": ""}
+
+        with patch.object(SandboxRunner, "run", autospec=True, side_effect=run), patch.object(
+                engine.provider, "invoke", side_effect=invoke):
+            engine.execute()
+        self.assertEqual(selections, 2)
+        self.assertEqual(model_calls, 3)
+        self.assertIn("selector retry observed", self.harness.status(engine.run_id).error)
+
+    def test_replacement_context_reserves_frozen_evidence_before_admission(self):
+        payload = "é" * 2500
+        req = self.replacement_request(payload)
+        base = len(instructions(req.mode, Profile(name="coding"), req.replacement).encode()) + len(req.task)
+        self.harness.profiles["coding"] = {"main_context_bytes": base + 1000}
+        with self.assertRaisesRegex(ValueError, r"replacement evidence and task require main_context_bytes"):
+            self.harness.submit(req)
+        self.assertEqual(self.harness.list_runs()["total"], 0)
+
+        budget = base + 6700
+        self.harness.profiles["coding"]["main_context_bytes"] = budget
+        engine = Engine(self.harness.store, self.harness.submit(req))
+
+        def invoke(messages, *, role, schema=None):
+            self.assertLessEqual(sum(len(message["content"].encode()) for message in messages), budget)
+            if len(messages) == 2:
+                return '{"type":"tool","tool":"read_replacement_evidence","args":{}}'
+            self.assertIn(payload, messages[1]["content"])
+            self.assertIn(req.task, messages[1]["content"])
+            observation = json.loads(messages[-1]["content"])
+            self.assertEqual(observation["result"]["sha256"], req.replacement.evidence.sha256)
+            raise InterruptedError("bounded evidence observed")
+
+        with patch.object(SandboxRunner, "run", return_value={
+            "exit_code": 0, "timed_out": False, "output_truncated": False, "output": "",
+        }), patch.object(engine.provider, "invoke", side_effect=invoke):
+            engine.execute()
+        self.assertIn("bounded evidence observed", self.harness.status(engine.run_id).error)
+
+    def test_replacement_compiler_tail_and_current_artifact_are_readable(self):
+        req = self.replacement_request()
+        engine = Engine(self.harness.store, self.harness.submit(req))
+        diagnostic = "replacement.c:1: error: missing declaration"
+        output = "compiler header\n" + "x" * 6500 + "\n" + diagnostic
+        model_calls = 0
+
+        def invoke(messages, *, role, schema=None):
+            nonlocal model_calls
+            model_calls += 1
+            if model_calls == 1:
+                return json.dumps({"type": "tool", "tool": "apply_patch", "args": {"changes": [
+                    {"path": req.replacement.source_path, "expected_hash": None, "content": "BAD"},
+                ]}})
+            observation = json.loads(messages[-1]["content"])
+            if model_calls == 2:
+                readiness = observation["compile_readiness"]
+                self.assertEqual(readiness["failure_category"], "compiler_input_failure")
+                self.assertIn(diagnostic, readiness["output"])
+                return json.dumps({"type": "tool", "tool": "read_artifact", "args": {
+                    "artifact_id": readiness["artifact_id"], "offset": 6000,
+                }})
+            self.assertIn(diagnostic, observation["result"]["content"])
+            raise InterruptedError("compiler diagnostic observed")
+
+        def run(_runner, root, argv, **_):
+            if argv[-1] == "select":
+                (root / req.replacement.selector_path).write_text("selected\n")
+            failed = argv[-1] == "compile" and (root / req.replacement.source_path).exists()
+            return {"exit_code": 81 if failed else 0, "timed_out": False, "output_truncated": False,
+                    "output": output if failed else ""}
+
+        with patch.object(SandboxRunner, "run", autospec=True, side_effect=run), patch.object(
+                engine.provider, "invoke", side_effect=invoke):
+            engine.execute()
+        self.assertEqual(model_calls, 3)
+        self.assertIn("compiler diagnostic observed", self.harness.status(engine.run_id).error)
+
+    def test_replacement_recovery_requires_frozen_evidence_before_edit(self):
+        prepared = self.replacement_engine(with_evidence=True)
+        engine = Engine(prepared.store, prepared.run_id)
+        evidence = engine.request.replacement.evidence
+        Path(evidence.path).write_text("changed after submission")
+        calls = 0
+
+        def invoke(messages, *, role, schema=None):
+            nonlocal calls
+            calls += 1
+            target = engine.request.replacement.source_path
+            self.assertFalse((engine.workspace.root / target).exists())
+            if calls == 1:
+                return '{"type":"tool","tool":"run_check","args":{"check_id":"matching","phase":"candidate"}}'
+            if calls in (2, 3):
+                self.assertEqual(schema["properties"]["tool"]["const"], "read_replacement_evidence")
+                args = '{"path":"/etc/passwd"}' if calls == 2 else '{}'
+                return f'{{"type":"tool","tool":"read_replacement_evidence","args":{args}}}'
+            self.assertEqual(calls, 4)
+            observation = json.loads(messages[-1]["content"])
+            self.assertIn('{"instructions":["return 42"]}', messages[1]["content"])
+            self.assertEqual(observation["result"]["sha256"], evidence.sha256)
+            self.assertEqual(schema["anyOf"][0]["properties"]["tool"]["const"], "apply_patch")
+            raise InterruptedError("recovery handoff verified")
+
+        with patch.object(SandboxRunner, "run", return_value={
+            "exit_code": 0, "timed_out": False, "output_truncated": False, "output": "",
+        }), patch.object(engine.provider, "invoke", side_effect=invoke):
+            engine.execute()
+        self.assertEqual(calls, 4)
+        self.assertIn("recovery handoff verified", self.harness.status(engine.run_id).error)
+
+    def test_replacement_noop_recovery_retains_compilable_candidate(self):
+        prepared = self.replacement_engine(with_evidence=True)
+        engine = Engine(prepared.store, prepared.run_id)
+        target = engine.request.replacement.source_path
+        good = "int target(void) { return 1; }\n"
+        bad = "PLACEHOLDER"
+        calls = 0
+
+        def invoke(messages, *, role, schema=None):
+            nonlocal calls
+            calls += 1
+            def tool(name, **args):
+                return json.dumps(dict(type="tool", tool=name, args=args))
+            def edit(before, content):
+                expected = hashlib.sha256(before.encode()).hexdigest() if before is not None else None
+                return tool("apply_patch", changes=[dict(path=target, expected_hash=expected, content=content)])
+            if calls == 1:
+                return tool("read_replacement_evidence")
+            if calls == 2:
+                return edit(None, good)
+            if calls == 3:
+                return tool("run_check", check_id="matching", phase="candidate")
+            if calls == 4:
+                return edit(good, bad)
+            observation = json.loads(messages[-1]["content"])
+            if calls in (5, 6, 7):
+                checkpoint = observation["last_compilable_candidate"]
+                self.assertIn("comparison_artifact", checkpoint)
+                self.assertEqual(engine.store.read_artifact(engine.run_id, checkpoint["source_artifact"])["content"], good)
+                if calls >= 6:
+                    self.assertEqual(observation["status"], "no_change")
+                    self.assertEqual(observation["compile_readiness"]["failure_category"], "compiler_input_failure")
+                if calls == 7:
+                    self.assertIsNone(schema)
+                    return tool("read_artifact", artifact_id=checkpoint["source_artifact"])
+                self.assertIsNotNone(schema)
+                return edit(bad, bad)
+            if calls == 8:
+                self.assertEqual(observation["result"]["content"], good)
+                return edit(bad, good)
+            self.assertTrue(observation["compile_readiness"]["passed"])
+            raise InterruptedError("restoration verified")
+
+        def run(_runner, root, argv, **_):
+            code = 0
+            if argv[-1] == "select":
+                (root / "selector.s").write_text("selected\n")
+            elif argv[-1] == "compile" and (root / target).is_file() and (root / target).read_text() == bad:
+                code = 81
+            elif argv[-1] == "match":
+                code = 80
+            return {"exit_code": code, "timed_out": False, "output_truncated": False, "output": "diagnostic"}
+
+        with patch.object(SandboxRunner, "run", autospec=True, side_effect=run) as runner, patch.object(
+                engine.provider, "invoke", side_effect=invoke):
+            engine.execute()
+        self.assertEqual(calls, 9)
+        self.assertIn("restoration verified", self.harness.status(engine.run_id).error)
+        compile_calls = [call for call in runner.call_args_list if call.args[2][-1] == "compile"]
+        self.assertEqual(len(compile_calls), 4)  # Baseline, original, broken, restored.
+        self.assertEqual((engine.workspace.root / target).read_text(), good)
 
     def test_automatic_selection_fails_closed(self):
         for failure in ("stale", "source", "third_file", "verifier"):

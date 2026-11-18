@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .config import AgentConfig, load_config
+from .engine import main_prompt
 from .profiles import resolve_profile
 from .project_profiles import load_definitions, resolve_request, skill_metadata
 from .store import Store
@@ -72,6 +73,7 @@ class Harness:
                 raise ValueError("dependency must be a specific existing path")
         request = request.model_copy(update={"root": str(source), "readonly_dependencies": [str(Path(p).resolve()) for p in request.readonly_dependencies]})
         verifier = None
+        replacement_evidence = None
         replacement = request.replacement
         if replacement:
             if digest(checked_path(source, replacement.selector_path)) != replacement.original_selector_sha256:
@@ -82,7 +84,21 @@ class Harness:
             verifier = path.read_bytes()
             if hashlib.sha256(verifier).hexdigest() != replacement.verifier_sha256:
                 raise ValueError("replacement verifier SHA-256 does not match")
+            if replacement.evidence:
+                evidence = replacement.evidence
+                path = Path(evidence.path)
+                if (not path.is_absolute() or path.resolve() != path or not path.is_file()
+                        or not any(path.is_relative_to(dep) for dep in map(Path, request.readonly_dependencies))):
+                    raise ValueError("replacement evidence must be a canonical mounted file")
+                with path.open("rb") as stream:
+                    replacement_evidence = stream.read(5001)
+                if (not replacement_evidence.strip() or len(replacement_evidence) > 5000
+                        or hashlib.sha256(replacement_evidence).hexdigest() != evidence.sha256):
+                    raise ValueError("replacement evidence must match its digest and contain at most 5000 bytes")
+                replacement_evidence.decode("utf-8")
         profile = resolve_profile(request.profile or ("review" if request.mode == "review" else "coding"), self.config, self.profiles)
+        if replacement_evidence is not None:
+            main_prompt(request, profile, skills, evidence_bytes=len(replacement_evidence))
         frozen_config = asdict(self.config)
         frozen_config["_resolved_skills"] = skills
         frozen_config["_skill_metadata"] = skill_metadata(skills)
@@ -90,6 +106,8 @@ class Harness:
             run_id = self.store.create(request.model_dump(), frozen_config, profile.model_dump())
             if verifier is not None:
                 self.store.artifact(run_id, verifier)
+            if replacement_evidence is not None:
+                self.store.artifact(run_id, replacement_evidence)
             for probe in request.defect_probes:
                 definition = probe.model_dump()
                 definition["check_spec"] = next(c.model_dump() for c in request.checks if c.id == probe.check_id)
@@ -177,7 +195,12 @@ class Harness:
         config = dict(row["config"])
         selected = row["profile"]
         if profile and profile != selected["name"]:
-            selected = resolve_profile(profile, self.config, self.profiles).model_dump()
+            new_profile = resolve_profile(profile, self.config, self.profiles)
+            request = TaskRequest.model_validate(row["request"])
+            if request.replacement and request.replacement.evidence:
+                artifact = self.store.run_dir(run_id) / "artifacts" / request.replacement.evidence.sha256
+                main_prompt(request, new_profile, config.get("_resolved_skills", []), evidence_bytes=artifact.stat().st_size)
+            selected = new_profile.model_dump()
             config["_revision"] = config.get("_revision", 0)+1
         if row["state"] == "needs_input":
             if profile and profile != row["profile"]["name"]:

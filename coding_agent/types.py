@@ -46,6 +46,11 @@ class Profile(Contract):
     check_after_edit: bool = False
 
 
+class ReplacementEvidence(Contract):
+    path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class ReplacementSpec(Contract):
     target_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     source_path: str
@@ -56,6 +61,7 @@ class ReplacementSpec(Contract):
     verifier_path: str
     verifier_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     compile_check_id: str
+    evidence: ReplacementEvidence | None = None
 
 
 class TaskRequest(Contract):
